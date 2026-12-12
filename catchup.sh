@@ -64,39 +64,48 @@ prepare_target_clone
 # un backfill empile justement des commits anciens au sommet de l'historique
 # → tout compterait 0 et on recréerait des commits déjà présents.
 #
-# Stdin : "YYYY-MM-DD sujet" ; $1 : sujets acceptés (un par ligne)
-# Stdout : "YYYY-MM-DD n" pour les commits dont le sujet est dans la liste
-count_by_day() {
-    SUBJECTS="$1" awk '
-        BEGIN { n = split(ENVIRON["SUBJECTS"], a, "\n"); for (i = 1; i <= n; i++) ok[a[i]] = 1 }
-        { s = substr($0, 12); if (s in ok) c[$1]++ }
-        END { for (d in c) print d, c[d] }'
-}
 # Commits du bot (bot.sh / catchup.sh / backfill.sh)
 bot_counts=$(git log --author="<${GITHUB_PERSO_EMAIL}>" --format='%ad %s' --date=format-local:%Y-%m-%d \
     | count_by_day "$(printf '%s\n' "${COMMIT_MESSAGES[@]}")")
 # Commits squash des PRs de cosmetic.sh (auteur fixé par GitHub au merge : pas de filtre --author)
 cosmetic_counts=$(git log --format='%ad %s' --date=format-local:%Y-%m-%d \
     | count_by_day "$(printf '%s\n' "${PR_TITLES[@]}")")
-lookup() {
-    echo "$1" | awk -v d="$2" '$1 == d { n = $2 } END { print n + 0 }'
-}
 
 # --- Détecte deltas ---
 # Même règle que bot.sh : commits = pro − 2 × PRs cosmetic du jour, plafonné.
 # Ici on prend les PRs cosmetic RÉELLEMENT créées : si cosmetic.sh a raté un
 # jour, ses contributions sont complétées en commits.
+# Le plancher s'applique aussi ici, avec une cible ALÉATOIRE déterministe
+# par jour (même valeur que bot.sh pour une journée donnée).
 declare -a plan_day plan_delta
 total_to_create=0
 
 while read -r day pro_count; do
     [ -z "$day" ] && continue
     pro_count=${pro_count:-0}
-    prs=$(lookup "$cosmetic_counts" "$day")
-    target=$((pro_count - 2 * prs))
-    [ "$target" -lt 0 ] && target=0
-    [ "$target" -gt "$MAX_COMMITS_PER_DAY" ] && target=$MAX_COMMITS_PER_DAY
-    perso_count=$(lookup "$bot_counts" "$day")
+    prs=$(echo "$cosmetic_counts" | lookup_day "$day")
+    reserved=$((2 * prs))
+
+    mirror_commits=$((pro_count - reserved))
+    [ "$mirror_commits" -lt 0 ] && mirror_commits=0
+    [ "$mirror_commits" -gt "$MAX_COMMITS_PER_DAY" ] && mirror_commits=$MAX_COMMITS_PER_DAY
+
+    if [ "$MIN_COMMITS_PER_DAY" -le 0 ]; then
+        target=$mirror_commits
+    else
+        floor_total=$(daily_floor_target "$day" "$MIN_COMMITS_PER_DAY" "$MAX_COMMITS_PER_DAY")
+        floor_commits=$((floor_total - reserved))
+        [ "$floor_commits" -lt 0 ] && floor_commits=0
+        [ "$floor_commits" -gt "$MAX_COMMITS_PER_DAY" ] && floor_commits=$MAX_COMMITS_PER_DAY
+        if [ "$pro_count" -ge "$MIN_COMMITS_PER_DAY" ]; then
+            target=$mirror_commits
+        else
+            target=$floor_commits
+            [ "$mirror_commits" -gt "$target" ] && target=$mirror_commits
+        fi
+    fi
+
+    perso_count=$(echo "$bot_counts" | lookup_day "$day")
     delta=$((target - perso_count))
     if [ "$delta" -gt 0 ]; then
         log "  $day : pro=$pro_count PRs cosmetic=$prs → cible $target commit(s), perso=$perso_count → manque $delta"

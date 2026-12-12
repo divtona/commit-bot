@@ -93,7 +93,7 @@ Your work account can be closed, suspended, or simply lose access to its token. 
 
 | Script | Behaviour when the Pro account is unavailable |
 |---|---|
-| [`bot.sh`](bot.sh) | Creates `MIN_COMMITS_PER_DAY` fictional commits per day (default: 1) instead of mirroring the Pro count. Exits 0. |
+| [`bot.sh`](bot.sh) | Creates a **random** number of fictional commits per day (at least `MIN_COMMITS_PER_DAY`, at most `MAX_COMMITS_PER_DAY`) instead of mirroring the Pro count. The target is derived from the date, so it is stable for a given day but varies from one day to the next — no flat line of identical squares. Exits 0. |
 | [`catchup.sh`](catchup.sh) | Nothing to catch up (the Pro history is unreadable). Posts a "no-op" Discord message. Exits 0. |
 | [`cosmetic.sh`](cosmetic.sh) | Creates no PRs (there is no Pro activity to mirror); the scheduled issue is still created. Exits 0. |
 | [`weekly-summary.sh`](weekly-summary.sh) | The weekly recap omits the Pro section and shows `Compte pro — indisponible (mode autonome)`. Exits 0. |
@@ -237,6 +237,7 @@ flowchart TB
 | `TARGET_CLONE_DIR` | no (default `~/.commit-bot-target`) | Local directory where the target repo is cloned |
 | `TARGET_LOG_FILE` | no (default `notes.md`) | File in the target repo that the bot appends to |
 | `MAX_COMMITS_PER_DAY` | no (default `10`) | Cap on mirrored commits per day |
+| `MIN_COMMITS_PER_DAY` | no (default `5`) | Daily floor. When the Pro account is inactive (or below the floor), the bot targets a **random** value between `MIN_COMMITS_PER_DAY` and `MAX_COMMITS_PER_DAY`, derived from the date — stable for a given day, different the next. Set to `0` for strict mirroring (no floor). |
 | `TZ` | no (default `Africa/Lome`) | IANA timezone — must match your GitHub profile's timezone |
 
 ---

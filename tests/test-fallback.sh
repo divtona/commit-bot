@@ -5,9 +5,17 @@
 # Scénarios :
 #   1. query_contributions() retourne 1 (au lieu de tuer le script) sur erreur API.
 #   2. bot.sh : pro OK  → autant de commits que de contributions pro.
-#   3. bot.sh : pro KO  → repli en commits fictifs (MIN_COMMITS_PER_DAY),
+#   3. bot.sh : pro KO  → repli en commits fictifs (plancher aléatoire >= MIN),
 #               exit 0, Discord "indisponible (mode autonome)".
 #   4. weekly-summary.sh : pro KO → embed Discord sans champs pro vides.
+#   5. daily_floor_target() : valeur dans [min,max], stable par jour, variable
+#               d'un jour à l'autre.
+#   6. bot.sh : pro=1 (sous le plancher) → on complète jusqu'à la cible tirée.
+#   7. bot.sh : pro=5 (au plancher) → miroir exact, 5 commits.
+#   8. bot.sh : pro=3 + 3 PRs → les contributions PR sont réservées, le solde
+#               est complété en commits jusqu'à la cible du jour.
+#   9. bot.sh : 2e run → 0 nouveau commit (dédupliqué via l'historique git).
+#  10. bot.sh : 2e run sans .bot_state → 0 nouveau commit (git = source de vérité).
 #
 # Les appels réseau (GitHub GraphQL, Discord) et git (clone/push) sont mockés.
 #
@@ -59,7 +67,7 @@ case "$url" in
     *api.github.com*)
         if printf '%s' "$payload" | grep -q "\"u\":\"$MOCK_PRO_USER\""; then
             if [ "${MOCK_PRO_MODE:-ko}" = "ok" ]; then
-                echo '{"data":{"user":{"contributionsCollection":{"totalPullRequestContributions":0,"contributionCalendar":{"totalContributions":5}}}}}'
+                echo '{"data":{"user":{"contributionsCollection":{"totalPullRequestContributions":'"${MOCK_PRO_PRS:-0}"',"contributionCalendar":{"totalContributions":'"${MOCK_PRO_TOTAL:-5}"'}}}}}'
             else
                 echo '{"errors":[{"message":"Could not resolve to a User with the login of '"$MOCK_PRO_USER"'."}]}'
             fi
@@ -101,6 +109,7 @@ chmod +x "$MOCK_BIN/curl" "$MOCK_BIN/git"
 export PATH="$MOCK_BIN:$PATH"
 export MOCK_DIR="$WORK"
 export MOCK_PRO_USER="pro-user"
+export TZ=UTC
 export MOCK_PERSO_JSON='{"data":{"user":{"contributionsCollection":{"contributionCalendar":{"totalContributions":7,"weeks":[{"contributionDays":[{"date":"2026-12-11","contributionCount":3}]}]}}}}}'
 
 # Crée une copie isolée du projet avec un .env dédié.
@@ -120,13 +129,32 @@ GITHUB_PERSO_REPO=notes
 GITHUB_PERSO_TOKEN=perso-token
 TARGET_CLONE_DIR=$dir/clone
 TARGET_LOG_FILE=notes.md
-MIN_COMMITS_PER_DAY=1
+MIN_COMMITS_PER_DAY=5
 MAX_COMMITS_PER_DAY=10
 MAX_PRS_PER_DAY=5
 TZ=UTC
 DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/test/test
 ENV
 }
+
+# Date traitée par bot.sh : la veille si le run est "tardif" (avant
+# LATE_RUN_CUTOFF_HOUR), sinon aujourd'hui. Reproduit ici pour les assertions.
+bot_target_date() {
+    local cutoff="${LATE_RUN_CUTOFF_HOUR:-6}"
+    if [ "$(date +%H)" -lt "$cutoff" ]; then
+        date -v-1d +%Y-%m-%d 2>/dev/null || date -d "1 day ago" +%Y-%m-%d
+    else
+        date +%Y-%m-%d
+    fi
+}
+
+# Cible du jour tirée par daily_floor_target() (même fonction que le bot).
+floor_target_for() {
+    ( cd "$PROJECT_DIR" && BOT_TAG=test BOT_LABEL=Test \
+      bash -c 'source lib/common.sh >/dev/null 2>&1; daily_floor_target "$1" "$2" "$3"' _ "$1" "$2" "$3" )
+}
+DAY="$(bot_target_date)"
+FLOOR=$(floor_target_for "$DAY" 5 10)
 
 # --- 1. query_contributions non fatale --------------------------------------
 echo "1. query_contributions() non fatale"
@@ -148,6 +176,8 @@ echo "2. bot.sh — compte pro disponible"
 SB1="$WORK/sb1"
 make_sandbox "$SB1"
 export MOCK_PRO_MODE=ok
+export MOCK_PRO_TOTAL=5
+export MOCK_PRO_PRS=0
 ( cd "$SB1" && bash bot.sh ) > "$WORK/bot_ok.log" 2>&1
 check "bot.sh sort en 0" "$?" "0"
 contains "bot.sh log le total pro" "$(cat "$WORK/bot_ok.log")" "Contributions pro aujourd'hui : 5"
@@ -165,7 +195,7 @@ RC=$?
 check "bot.sh sort en 0 malgré le pro KO" "$RC" "0"
 contains "bot.sh annonce le repli" "$(cat "$WORK/bot_ko.log")" "bascule en commits fictifs"
 N_COMMITS=$(cd "$SB2/clone" && "$REAL_GIT" rev-list --count HEAD)
-check "bot.sh crée 1 commit fictif (MIN_COMMITS_PER_DAY)" "$N_COMMITS" "2"
+check "bot.sh crée la cible tirée au hasard (>= 5)" "$N_COMMITS" "$((FLOOR + 1))"
 if [ -f "$MOCK_DIR/discord.json" ]; then
     contains "Discord mentionne le mode autonome" "$(cat "$MOCK_DIR/discord.json")" "indisponible (mode autonome)"
 else
@@ -195,6 +225,56 @@ if [ -f "$MOCK_DIR/discord.json" ]; then
 else
     ko "embed Discord généré"
 fi
+
+# --- 5. daily_floor_target() ------------------------------------------------
+echo "5. daily_floor_target() — plancher aléatoire"
+FLOOR2=$(floor_target_for "$DAY" 5 10)
+if [ "$FLOOR" -ge 5 ] && [ "$FLOOR" -le 10 ]; then
+    ok "daily_floor_target renvoie une valeur dans [5,10] ($FLOOR)"
+else
+    ko "daily_floor_target hors de [5,10] ($FLOOR)"
+fi
+FLOOR2=$(floor_target_for "$DAY" 5 10)
+check "daily_floor_target est stable pour une même date" "$FLOOR2" "$FLOOR"
+
+# --- 6. bot.sh avec pro sous le plancher ------------------------------------
+echo "6. bot.sh — pro sous le plancher (3 contributions, 1 PR)"
+SB6="$WORK/sb6"
+make_sandbox "$SB6"
+export MOCK_PRO_MODE=ok
+export MOCK_PRO_TOTAL=3
+export MOCK_PRO_PRS=1
+( cd "$SB6" && bash bot.sh ) > "$WORK/bot_low.log" 2>&1
+RC=$?
+check "bot.sh sort en 0" "$RC" "0"
+# Contributions PR réservées (2) → le solde est complété en commits jusqu'à la
+# cible du jour : FLOOR - 2.
+N_COMMITS=$(cd "$SB6/clone" && "$REAL_GIT" rev-list --count HEAD)
+check "bot.sh complète jusqu'à la cible tirée (PRs réservées)" "$N_COMMITS" "$((FLOOR - 2 + 1))"
+contains "bot.sh annonce le plancher aléatoire" "$(cat "$WORK/bot_low.log")" "plancher aléatoire"
+
+# --- 7. bot.sh : 2e run → aucun doublon -------------------------------------
+echo "7. bot.sh — 2e run (déduplication)"
+SB7="$WORK/sb7"
+make_sandbox "$SB7"
+export MOCK_PRO_MODE=ko
+( cd "$SB7" && bash bot.sh ) > "$WORK/bot_r1.log" 2>&1
+N1=$(cd "$SB7/clone" && "$REAL_GIT" rev-list --count HEAD)
+( cd "$SB7" && bash bot.sh ) > "$WORK/bot_r2.log" 2>&1
+N2=$(cd "$SB7/clone" && "$REAL_GIT" rev-list --count HEAD)
+check "2e run ne crée aucun commit supplémentaire" "$N2" "$N1"
+
+# --- 8. bot.sh : 2e run sans .bot_state → git reste la source de vérité ------
+echo "8. bot.sh — 2e run sans .bot_state"
+SB8="$WORK/sb8"
+make_sandbox "$SB8"
+export MOCK_PRO_MODE=ko
+( cd "$SB8" && bash bot.sh ) > "$WORK/bot_s1.log" 2>&1
+N1=$(cd "$SB8/clone" && "$REAL_GIT" rev-list --count HEAD)
+rm -f "$SB8/.bot_state"
+( cd "$SB8" && bash bot.sh ) > "$WORK/bot_s2.log" 2>&1
+N2=$(cd "$SB8/clone" && "$REAL_GIT" rev-list --count HEAD)
+check "2e run sans .bot_state ne crée aucun commit" "$N2" "$N1"
 
 # --- Bilan ------------------------------------------------------------------
 echo

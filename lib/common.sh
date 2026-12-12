@@ -89,6 +89,9 @@ load_env() {
     TARGET_CLONE_DIR="${TARGET_CLONE_DIR:-$HOME/.commit-bot-target}"
     TARGET_LOG_FILE="${TARGET_LOG_FILE:-notes.md}"
     MAX_COMMITS_PER_DAY="${MAX_COMMITS_PER_DAY:-10}"
+    # Plancher quotidien : cible minimale en contributions/jour (voir
+    # daily_floor_target). 0 = pas de plancher.
+    MIN_COMMITS_PER_DAY="${MIN_COMMITS_PER_DAY:-5}"
     # Partagé par cosmetic.sh (PRs créées) et bot.sh (contributions réservées)
     MAX_PRS_PER_DAY="${MAX_PRS_PER_DAY:-5}"
     LATE_RUN_CUTOFF_HOUR="${LATE_RUN_CUTOFF_HOUR:-6}"
@@ -126,6 +129,36 @@ target_date() {
     else
         date +"$1"
     fi
+}
+
+# --- Cible quotidienne ---
+# Plancher aléatoire : entier dans [min, max], DÉTERMINISTE pour une date
+# donnée (même jour => même cible, donc re-run idempotent) mais différent
+# d'un jour à l'autre (évite la ligne plate de 5 carrés sur le graphe).
+# cksum est POSIX : même résultat sur GNU, BSD/macOS et Git Bash.
+daily_floor_target() {
+    local day="$1" min="$2" max="$3" sum span
+    [ "$max" -lt "$min" ] && max="$min"
+    span=$((max - min + 1))
+    sum=$(printf '%s' "$day" | cksum | awk '{print $1}')
+    echo $((min + (sum % span)))
+}
+
+# --- Comptage des commits déjà présents ---
+# Compte, par jour, les commits dont le sujet est dans la liste fournie.
+# Args : liste de sujets (un par ligne). Lit "YYYY-MM-DD sujet" sur stdin.
+# Stdout : "YYYY-MM-DD n" (jours ayant au moins un commit).
+count_by_day() {
+    SUBJECTS="$1" awk '
+        BEGIN { n = split(ENVIRON["SUBJECTS"], a, "\n"); for (i = 1; i <= n; i++) ok[a[i]] = 1 }
+        { s = substr($0, 12); if (s in ok) c[$1]++ }
+        END { for (d in c) print d, c[d] }'
+}
+
+# Extrait le compteur d'un jour dans une liste "YYYY-MM-DD n" lue sur stdin.
+# Args : jour (YYYY-MM-DD)
+lookup_day() {
+    awk -v d="$1" '$1 == d { n = $2 } END { print n + 0 }'
 }
 
 # --- API GitHub ---
