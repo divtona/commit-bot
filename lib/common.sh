@@ -32,7 +32,16 @@ notify_discord() {
         --argjson c "$color" --argjson f "$fields_json" \
         --arg footer "commit-bot — $BOT_TAG" \
         '{embeds:[{title:$t, description:$d, color:$c, fields:$f, footer:{text:$footer}, timestamp:(now | strftime("%Y-%m-%dT%H:%M:%SZ"))}]}')
-    curl -sS -X POST -H "Content-Type: application/json" -d "$payload" "$DISCORD_WEBHOOK_URL" >/dev/null 2>&1 || true
+    # Le JSON est envoye via un fichier, jamais en argument inline : sur Windows,
+    # curl.exe est natif et reencode l'argument en ANSI, ce qui casse les
+    # caracteres UTF-8 (em-dash) et fait repondre 400 a Discord.
+    # mktemp avec template : compatible GNU (Linux) et BSD (macOS).
+    local tmp
+    tmp=$(mktemp "${TMPDIR:-/tmp}/.commit-bot-discord.XXXXXX") || return 0
+    printf '%s' "$payload" > "$tmp"
+    curl -sS -X POST -H "Content-Type: application/json" --data-binary "@$tmp" \
+        "$DISCORD_WEBHOOK_URL" >/dev/null 2>&1 || true
+    rm -f "$tmp"
 }
 
 fail() {

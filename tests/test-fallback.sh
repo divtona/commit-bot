@@ -38,9 +38,21 @@ cat > "$MOCK_BIN/curl" <<'MOCK'
 #!/usr/bin/env bash
 url="${@: -1}"
 payload=""
+mode="none"
 prev=""
 for a in "$@"; do
-    [ "$prev" = "-d" ] && payload="$a"
+    # Payload inline (-d) ou via fichier (--data-binary @fichier) : les deux
+    # formes sont utilisees par notify_discord().
+    if [ "$prev" = "-d" ]; then
+        payload="$a"
+        mode="inline"
+    elif [ "$prev" = "--data-binary" ]; then
+        mode="file"
+        case "$a" in
+            @*) [ -r "${a#@}" ] && payload="$(cat "${a#@}")" ;;
+            *)  payload="$a" ;;
+        esac
+    fi
     prev="$a"
 done
 case "$url" in
@@ -57,6 +69,7 @@ case "$url" in
         ;;
     *discord*)
         printf '%s' "$payload" > "$MOCK_DIR/discord.json"
+        printf '%s' "$mode" > "$MOCK_DIR/discord_mode.txt"
         echo ok
         ;;
     *) echo ok ;;
@@ -158,6 +171,10 @@ if [ -f "$MOCK_DIR/discord.json" ]; then
 else
     ko "Discord mentionne le mode autonome (payload absent)"
 fi
+# Le payload doit partir via --data-binary @fichier : en argument inline,
+# curl.exe (Windows) reencode l'UTF-8 en ANSI et Discord repond 400.
+check "Discord envoie le payload via un fichier (UTF-8 safe)" \
+    "$(cat "$MOCK_DIR/discord_mode.txt" 2>/dev/null || echo absent)" "file"
 
 # --- 4. weekly-summary.sh avec pro indisponible -----------------------------
 echo "4. weekly-summary.sh — compte pro indisponible"
